@@ -1,0 +1,121 @@
+name: Web build Android (panel)
+
+# Workflow exclusivo para generar versiones personalizadas del APK (nombre,
+# color de acento y logo). Solo se lanza a mano (workflow_dispatch) o desde
+# el panel web mas adelante -- no se dispara con los push.
+run-name: Build APK ${{ inputs.app_name || 'FoxRank' }} (${{ inputs.requested_by || github.actor }})
+
+on:
+  workflow_dispatch:
+    inputs:
+      app_name:
+        description: "Nombre de la app"
+        required: false
+        default: ""
+      accent_color:
+        description: "Color de acento, hex (ej. #3CD616)"
+        required: false
+        default: ""
+      icon_path:
+        description: "Ruta del icono dentro del repo/rama de assets (vacio = no cambiar)"
+        required: false
+        default: ""
+      logo_path:
+        description: "Ruta del logo dentro del repo/rama de assets (vacio = no cambiar)"
+        required: false
+        default: ""
+      assets_ref:
+        description: "Rama donde estan el icono/logo subidos (vacio = la misma del codigo)"
+        required: false
+        default: ""
+      requested_by:
+        description: "Quien lo pidio"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Descargar icono/logo (rama de assets)
+        if: ${{ inputs.assets_ref != '' }}
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.assets_ref }}
+          path: _assets
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Descargar apktool
+        run: |
+          mkdir -p tools
+          curl -fsSL -o tools/apktool.jar \
+            https://github.com/iBotPeaches/Apktool/releases/download/v2.9.3/apktool_2.9.3.jar
+          java -jar tools/apktool.jar --version
+
+      - name: Decodificar el APK plantilla
+        run: java -jar tools/apktool.jar d -f -o build/decoded template/FoxRank-template.apk
+
+      - name: Aplicar personalizacion (nombre, color, logo/icono)
+        env:
+          APP_NAME: ${{ inputs.app_name }}
+          ACCENT_COLOR: ${{ inputs.accent_color }}
+          ICON_PATH: ${{ inputs.icon_path }}
+          LOGO_PATH: ${{ inputs.logo_path }}
+          ASSETS_DIR: ${{ inputs.assets_ref != '' && '_assets' || '' }}
+        run: python3 scripts/customize_apk.py
+
+      - name: Recompilar el APK
+        run: java -jar tools/apktool.jar b build/decoded -o build/unsigned.apk
+
+      - name: Firmar y alinear
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -z "$KEYSTORE_B64" ]; then
+            echo "ERROR: falta el secret ANDROID_KEYSTORE_BASE64 (y los demas ANDROID_*) en este repo." >&2
+            echo "Settings -> Secrets and variables -> Actions -> New repository secret." >&2
+            exit 1
+          fi
+          echo "$KEYSTORE_B64" | base64 -d > build/argent.keystore
+
+          BUILD_TOOLS_DIR=$(find "$ANDROID_HOME/build-tools" -maxdepth 1 -mindepth 1 | sort -V | tail -1)
+          echo "Usando build-tools: $BUILD_TOOLS_DIR"
+
+          "$BUILD_TOOLS_DIR/zipalign" -p -f 4 build/unsigned.apk build/aligned.apk
+
+          "$BUILD_TOOLS_DIR/apksigner" sign \
+            --ks build/argent.keystore \
+            --ks-pass "pass:${KEYSTORE_PASSWORD}" \
+            --ks-key-alias "${KEY_ALIAS}" \
+            --key-pass "pass:${KEY_PASSWORD}" \
+            --out build/signed.apk \
+            build/aligned.apk
+
+          "$BUILD_TOOLS_DIR/apksigner" verify --print-certs build/signed.apk
+          rm -f build/argent.keystore
+
+      - name: Nombrar el archivo final
+        run: |
+          SAFE_NAME=$(echo "${{ inputs.app_name }}" | tr -c 'A-Za-z0-9_-' '_')
+          SAFE_NAME=${SAFE_NAME:-FoxRank}
+          mv build/signed.apk "${SAFE_NAME}-signed.apk"
+          sha256sum "${SAFE_NAME}-signed.apk"
+          echo "APK_NAME=${SAFE_NAME}-signed.apk" >> "$GITHUB_ENV"
+
+      - name: Subir resultado
+        uses: actions/upload-artifact@v4
+        with:
+          name: apk-${{ github.run_id }}
+          path: "*-signed.apk"
